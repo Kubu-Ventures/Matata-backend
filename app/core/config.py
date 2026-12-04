@@ -157,6 +157,13 @@ class Settings(BaseSettings):
     # distances into match probabilities (see GISService._probabilities).
     GPS_DEFAULT_ACCURACY_M: float = 15.0
 
+    # API keys for partner services that call GET /gis/building/match from
+    # their own servers, as comma-separated ``name:key`` pairs, e.g.
+    # ``mapper-bot:3f9c...``. A caller sending a known key in ``X-API-Key``
+    # gets its own, larger rate limit (see app/core/rate_limits.py); callers
+    # without a key share the per-IP public limit. Empty: no partner keys.
+    PARTNER_API_KEYS: str = ""
+
     # ── Celery ────────────────────────────────────────────────────────────────
     # Both default to REDIS_URL when left empty, so no change is needed for
     # development.  Override in production to use separate Redis databases or
@@ -275,6 +282,19 @@ class Settings(BaseSettings):
     def allowed_origins_list(self) -> list[str]:
         """Split the comma-separated ALLOWED_ORIGINS string into a list."""
         return [o.strip() for o in self.ALLOWED_ORIGINS.split(",") if o.strip()]
+
+    @property
+    def partner_api_keys(self) -> dict[str, str]:
+        """Parse PARTNER_API_KEYS into ``{key: partner_name}``.
+
+        Entries without a name or a key are ignored.
+        """
+        keys: dict[str, str] = {}
+        for entry in self.PARTNER_API_KEYS.split(","):
+            name, sep, key = entry.strip().partition(":")
+            if sep and name.strip() and key.strip():
+                keys[key.strip()] = name.strip()
+        return keys
 
 
 settings = Settings()  # type: ignore[call-arg]

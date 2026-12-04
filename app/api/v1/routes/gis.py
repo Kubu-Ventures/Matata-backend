@@ -8,32 +8,55 @@ response.
 Spec §13.5 — ``GET /gis/building/match``
 ----------------------------------------
 Synchronous endpoint used by the frontend location step.
-* Accepts ``lat``, ``lng``, ``accuracy_m`` query parameters.
+* Accepts ``lat``, ``lng``, ``accuracy_m`` and ``limit`` query parameters.
 * Returns ``{ building_id, footprint_geojson, confidence, distance_m,
-  candidates }`` — ``candidates`` lists up to three nearest buildings so the
-  client can let the reporter confirm which one they meant.
-* Response is cached per ``(lat, lng)`` rounded to 5 decimal places, TTL 30 s.
+  candidates }`` — ``candidates`` lists the nearest buildings (three by
+  default, up to five) so the client can let the reporter confirm which one
+  they meant.
+* Rate-limited per client IP, or per partner when an ``X-API-Key`` is sent.
+* Response is cached per ``(lat, lng, accuracy_m, limit)``, TTL 30 s.
 """
 
 from __future__ import annotations
 
 import gzip
+import hmac
 import json
 import logging
 from dataclasses import asdict
 from typing import List, Optional
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi import (
+    APIRouter,
+    Depends,
+    Header,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+)
 from pydantic import BaseModel
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
 from app.api.v1.routes.auth import get_current_user
+from app.core.config import settings
 from app.core.dependencies import get_db, get_redis, get_sync_db
+from app.core.rate_limits import (
+    RATE_GIS_MATCH_PARTNER_LIMIT,
+    RATE_GIS_MATCH_PUBLIC_LIMIT,
+    RATE_GIS_MATCH_WINDOW_SECONDS,
+)
+from app.services.auth_service import RateLimitedError, check_rate_limit
 from app.services.geocoding_service import get_geocoding_provider
-from app.services.gis_service import BuildingMatch, GISService
+from app.services.gis_service import (
+    MAX_CANDIDATES,
+    MAX_CANDIDATES_LIMIT,
+    BuildingMatch,
+    GISService,
+)
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/gis", tags=["GIS"])
@@ -67,8 +90,48 @@ class BuildingMatchResponse(BaseModel):
 _CACHE_TTL_S = 30
 
 
-def _cache_key(lat: float, lng: float) -> str:
-    return f"gis:match:{round(lat, 5)}:{round(lng, 5)}"
+def _cache_key(lat: float, lng: float, accuracy_m: Optional[float], limit: int) -> str:
+    # Accuracy changes the probabilities and the search radius, so it is part
+    # of the key (rounded to whole metres; "-" when the client sent none).
+    acc = "-" if accuracy_m is None else str(round(accuracy_m))
+    return f"gis:match:{round(lat, 5)}:{round(lng, 5)}:{acc}:{limit}"
+
+
+def _partner_for_key(api_key: str) -> Optional[str]:
+    """Return the partner name for a configured API key, else ``None``."""
+    for key, name in settings.partner_api_keys.items():
+        if hmac.compare_digest(api_key.encode(), key.encode()):
+            return name
+    return None
+
+
+async def _enforce_match_rate_limit(
+    request: Request, redis: Redis, api_key: Optional[str]
+) -> None:
+    """Apply the partner or public rate limit; raise 401/429 on failure."""
+    if api_key:
+        partner = _partner_for_key(api_key)
+        if partner is None:
+            raise HTTPException(status_code=401, detail="Invalid API key.")
+        bucket = f"gis_match:partner:{partner}"
+        limit = RATE_GIS_MATCH_PARTNER_LIMIT
+    else:
+        client_ip = request.client.host if request.client else "unknown"
+        bucket = f"gis_match:ip:{client_ip}"
+        limit = RATE_GIS_MATCH_PUBLIC_LIMIT
+    try:
+        await check_rate_limit(
+            redis,
+            bucket=bucket,
+            limit=limit,
+            window_seconds=RATE_GIS_MATCH_WINDOW_SECONDS,
+        )
+    except RateLimitedError as exc:
+        raise HTTPException(
+            status_code=429,
+            detail="Too many requests. Please try again shortly.",
+            headers={"Retry-After": str(RATE_GIS_MATCH_WINDOW_SECONDS)},
+        ) from exc
 
 
 # ---------------------------------------------------------------------------
@@ -83,13 +146,15 @@ def _cache_key(lat: float, lng: float) -> str:
     description=(
         "Returns the best-matching building footprint for the supplied GPS "
         "coordinates, using point-in-polygon → nearest-neighbour matching "
-        "against the loaded building footprints (Microsoft or OSM), plus up "
-        "to three nearest candidate buildings.  "
-        "Results are cached per ``(lat, lng)`` rounded to 5 decimal places "
-        "for 30 seconds."
+        "against the loaded building footprints (Microsoft or OSM), plus the "
+        "nearest candidate buildings with their match probability (``limit``, "
+        "three by default, at most five). Partner services send their key in "
+        "``X-API-Key`` for their own rate limit; other callers are limited "
+        "per IP. Results are cached for 30 seconds."
     ),
 )
 async def match_building(
+    request: Request,
     lat: float = Query(..., ge=-90.0, le=90.0, description="WGS84 latitude."),
     lng: float = Query(..., ge=-180.0, le=180.0, description="WGS84 longitude."),
     accuracy_m: Optional[float] = Query(
@@ -97,11 +162,19 @@ async def match_building(
         ge=0.0,
         description="Device-reported horizontal GPS accuracy in metres.",
     ),
+    limit: int = Query(
+        default=MAX_CANDIDATES,
+        ge=1,
+        le=MAX_CANDIDATES_LIMIT,
+        description="How many candidate buildings to return (1-5).",
+    ),
+    x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
     db: Session = Depends(get_sync_db),
     redis: Redis = Depends(get_redis),
 ) -> BuildingMatchResponse:
     """Return the nearest building footprint for the supplied GPS coordinates."""
-    cache_key = _cache_key(lat, lng)
+    await _enforce_match_rate_limit(request, redis, x_api_key)
+    cache_key = _cache_key(lat, lng, accuracy_m, limit)
 
     # ── Cache check ──────────────────────────────────────────────────────────
     cached = await redis.get(cache_key)
@@ -119,6 +192,7 @@ async def match_building(
         accuracy_m=accuracy_m,
         geocoding_provider=get_geocoding_provider(),
         with_candidates=True,
+        max_candidates=limit,
     )
 
     candidates = [BuildingCandidateResponse(**asdict(c)) for c in match.candidates]

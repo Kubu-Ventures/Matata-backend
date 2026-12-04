@@ -104,6 +104,9 @@ class BuildingMatch:
 
 
 MAX_CANDIDATES = 3
+# Most candidates a caller may ask for (a picker showing five numbered
+# buildings). Must not exceed _PROBABILITY_POOL.
+MAX_CANDIDATES_LIMIT = 5
 _LANDMARK_RADIUS_M = 100.0
 # Buildings considered when sharing out the match probability.
 _PROBABILITY_POOL = 10
@@ -143,6 +146,7 @@ class GISService:
         landmark_description: Optional[str] = None,
         geocoding_provider=None,
         with_candidates: bool = False,
+        max_candidates: int = MAX_CANDIDATES,
     ) -> BuildingMatch:
         """Run the four-step matching sequence and return the best result.
 
@@ -156,10 +160,14 @@ class GISService:
                                    (skip geocoding).
             with_candidates:       Also fill ``candidates`` with the nearest
                                    buildings (one extra query per match).
+            max_candidates:        How many candidates to return, at most
+                                   ``MAX_CANDIDATES_LIMIT``.
 
         Returns:
             ``BuildingMatch`` with the best available result.
         """
+        max_candidates = max(1, min(max_candidates, MAX_CANDIDATES_LIMIT))
+
         # Step 1 & 2 — GPS-based matching
         if lat is not None and lng is not None:
             search_radius_m = self._compute_search_radius(accuracy_m)
@@ -177,13 +185,16 @@ class GISService:
                 )
                 self._apply_probabilities(match, pool, accuracy_m)
                 if with_candidates:
-                    match.candidates = pool[:MAX_CANDIDATES]
+                    match.candidates = pool[:max_candidates]
                 return match
 
         # Step 3: landmark geocoding fallback
         if landmark_description and geocoding_provider is not None:
             match = self._landmark_geocoding(
-                landmark_description, geocoding_provider, with_candidates
+                landmark_description,
+                geocoding_provider,
+                with_candidates,
+                max_candidates,
             )
             if match:
                 return match
@@ -486,6 +497,7 @@ class GISService:
         landmark_description: str,
         geocoding_provider,
         with_candidates: bool = False,
+        max_candidates: int = MAX_CANDIDATES,
     ) -> Optional[BuildingMatch]:
         """Step 3 — geocode the landmark text, then run nearest-neighbour."""
         from app.services.geocoding_service import GeocodingError
@@ -516,7 +528,7 @@ class GISService:
             confidence=min(match.confidence, 0.5),
             distance_m=match.distance_m,
             footprint_geojson=match.footprint_geojson,
-            candidates=pool[:MAX_CANDIDATES] if with_candidates else [],
+            candidates=pool[:max_candidates] if with_candidates else [],
         )
 
     # ------------------------------------------------------------------
