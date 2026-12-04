@@ -14,6 +14,8 @@ Synchronous endpoint used by the frontend location step.
   default, up to five) so the client can let the reporter confirm which one
   they meant.
 * Rate-limited per client IP, or per partner when an ``X-API-Key`` is sent.
+* ``format=geojson`` returns the candidates as a GeoJSON FeatureCollection
+  (one feature per building, ranked) for services that draw them on a map.
 * Response is cached per ``(lat, lng, accuracy_m, limit)``, TTL 30 s.
 """
 
@@ -24,7 +26,7 @@ import hmac
 import json
 import logging
 from dataclasses import asdict
-from typing import List, Optional
+from typing import Any, List, Literal, Optional, Tuple, Union
 from uuid import UUID
 
 from fastapi import (
@@ -36,6 +38,7 @@ from fastapi import (
     Request,
     Response,
 )
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -97,6 +100,48 @@ def _cache_key(lat: float, lng: float, accuracy_m: Optional[float], limit: int) 
     return f"gis:match:{round(lat, 5)}:{round(lng, 5)}:{acc}:{limit}"
 
 
+def _osm_ref(external_id: str) -> Tuple[Optional[str], Optional[int]]:
+    """Split ``osm:way/123`` into ``("way", 123)``; other ids give Nones."""
+    if not external_id.startswith("osm:"):
+        return None, None
+    osm_type, _, osm_id = external_id[len("osm:") :].partition("/")
+    if osm_type not in ("node", "way", "relation") or not osm_id.isdigit():
+        return None, None
+    return osm_type, int(osm_id)
+
+
+def _to_feature_collection(
+    response: BuildingMatchResponse,
+    lat: float,
+    lng: float,
+    accuracy_m: Optional[float],
+) -> dict[str, Any]:
+    """Render the candidates as a GeoJSON FeatureCollection, most likely first."""
+    features = []
+    for rank, cand in enumerate(response.candidates, start=1):
+        osm_type, osm_id = _osm_ref(cand.external_id)
+        features.append(
+            {
+                "type": "Feature",
+                "id": cand.external_id,
+                "geometry": json.loads(cand.footprint_geojson),
+                "properties": {
+                    "rank": rank,
+                    "osm_type": osm_type,
+                    "osm_id": osm_id,
+                    "probability": round(cand.probability, 4),
+                    "distance_m": round(cand.distance_m, 2),
+                },
+            }
+        )
+    return {
+        "type": "FeatureCollection",
+        "query": {"lat": lat, "lng": lng, "accuracy_m": accuracy_m},
+        "features": features,
+        "attribution": "© OpenStreetMap contributors",
+    }
+
+
 def _partner_for_key(api_key: str) -> Optional[str]:
     """Return the partner name for a configured API key, else ``None``."""
     for key, name in settings.partner_api_keys.items():
@@ -150,7 +195,10 @@ async def _enforce_match_rate_limit(
         "nearest candidate buildings with their match probability (``limit``, "
         "three by default, at most five). Partner services send their key in "
         "``X-API-Key`` for their own rate limit; other callers are limited "
-        "per IP. Results are cached for 30 seconds."
+        "per IP. ``format=geojson`` returns the candidates as a GeoJSON "
+        "FeatureCollection (rank, osm_type, osm_id, probability, distance_m "
+        "per building) for drawing them on a map. Results are cached for 30 "
+        "seconds."
     ),
 )
 async def match_building(
@@ -168,12 +216,35 @@ async def match_building(
         le=MAX_CANDIDATES_LIMIT,
         description="How many candidate buildings to return (1-5).",
     ),
+    response_format: Literal["default", "geojson"] = Query(
+        default="default",
+        alias="format",
+        description="``geojson`` for a FeatureCollection of the candidates.",
+    ),
     x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
     db: Session = Depends(get_sync_db),
     redis: Redis = Depends(get_redis),
-) -> BuildingMatchResponse:
+) -> Union[BuildingMatchResponse, JSONResponse]:
     """Return the nearest building footprint for the supplied GPS coordinates."""
     await _enforce_match_rate_limit(request, redis, x_api_key)
+    response = await _match_cached(db, redis, lat, lng, accuracy_m, limit)
+    if response_format == "geojson":
+        return JSONResponse(
+            content=_to_feature_collection(response, lat, lng, accuracy_m),
+            media_type="application/geo+json",
+        )
+    return response
+
+
+async def _match_cached(
+    db: Session,
+    redis: Redis,
+    lat: float,
+    lng: float,
+    accuracy_m: Optional[float],
+    limit: int,
+) -> BuildingMatchResponse:
+    """Run the match, served from the 30-second Redis cache when possible."""
     cache_key = _cache_key(lat, lng, accuracy_m, limit)
 
     # ── Cache check ──────────────────────────────────────────────────────────
