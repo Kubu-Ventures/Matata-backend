@@ -1399,6 +1399,107 @@ class TestGISBuildingMatchEndpoint:
         response, _ = self._get(app_client, headers={"X-API-Key": "s3cret-key"})
         assert response.status_code == 429
 
+    def test_geojson_format_returns_ranked_feature_collection(self, app_client):
+        from app.services.gis_service import BuildingCandidate, BuildingMatch
+
+        neighbour = uuid4()
+        mock_match = BuildingMatch(
+            building_id=_BUILDING_ID,
+            confidence=0.7,
+            distance_m=1.0,
+            footprint_geojson=_FOOTPRINT_GEOJSON,
+            candidates=[
+                BuildingCandidate(
+                    _BUILDING_ID, "osm:way/11", 1.234567, _FOOTPRINT_GEOJSON, 0.712345
+                ),
+                BuildingCandidate(
+                    neighbour, "ms:abc", 6.0, _FOOTPRINT_GEOJSON, 0.287655
+                ),
+            ],
+        )
+        with patch("app.api.v1.routes.gis.GISService") as MockGIS:
+            MockGIS.return_value.match_building.return_value = mock_match
+            response = app_client.get(
+                "/api/v1/gis/building/match",
+                params={
+                    "lat": -1.295,
+                    "lng": 36.805,
+                    "accuracy_m": 8,
+                    "format": "geojson",
+                },
+            )
+
+        assert response.status_code == 200
+        assert response.headers["content-type"].startswith("application/geo+json")
+        body = response.json()
+        assert body["type"] == "FeatureCollection"
+        assert body["query"] == {"lat": -1.295, "lng": 36.805, "accuracy_m": 8.0}
+        assert "OpenStreetMap" in body["attribution"]
+        first, second = body["features"]
+        assert first["type"] == "Feature"
+        assert first["id"] == "osm:way/11"
+        assert first["geometry"] == json.loads(_FOOTPRINT_GEOJSON)
+        assert first["properties"] == {
+            "rank": 1,
+            "osm_type": "way",
+            "osm_id": 11,
+            "probability": 0.7123,
+            "distance_m": 1.23,
+        }
+        # A non-OSM footprint keeps its id but has no OSM reference.
+        assert second["properties"]["rank"] == 2
+        assert second["properties"]["osm_type"] is None
+        assert second["properties"]["osm_id"] is None
+
+    def test_geojson_format_with_no_match_is_empty(self, app_client):
+        from app.services.gis_service import BuildingMatch
+
+        empty = BuildingMatch(
+            building_id=None, confidence=0.0, distance_m=None, footprint_geojson=None
+        )
+        with patch("app.api.v1.routes.gis.GISService") as MockGIS:
+            MockGIS.return_value.match_building.return_value = empty
+            response = app_client.get(
+                "/api/v1/gis/building/match",
+                params={"lat": -1.295, "lng": 36.805, "format": "geojson"},
+            )
+
+        assert response.status_code == 200
+        assert response.json()["features"] == []
+
+    def test_unknown_format_is_rejected(self, app_client):
+        response, _ = self._get(
+            app_client, params={"lat": -1.295, "lng": 36.805, "format": "xml"}
+        )
+        assert response.status_code == 422
+
+    def test_default_format_is_unchanged(self, app_client):
+        response, _ = self._get(app_client)
+        body = response.json()
+        assert set(body) == {
+            "building_id",
+            "footprint_geojson",
+            "confidence",
+            "distance_m",
+            "candidates",
+        }
+
+    @pytest.mark.parametrize(
+        "external_id,expected",
+        [
+            ("osm:way/412730220", ("way", 412730220)),
+            ("osm:relation/7", ("relation", 7)),
+            ("osm:node/5", ("node", 5)),
+            ("ms:abc", (None, None)),
+            ("osm:way/abc", (None, None)),
+            ("osm:area/1", (None, None)),
+        ],
+    )
+    def test_osm_ref_parsing(self, external_id, expected):
+        from app.api.v1.routes.gis import _osm_ref
+
+        assert _osm_ref(external_id) == expected
+
     def test_unknown_api_key_is_rejected(self, app_client, monkeypatch):
         from app.core.config import settings
 
