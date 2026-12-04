@@ -333,6 +333,38 @@ class TestGISServiceCandidates:
         assert result.candidates == []
         assert db.execute.call_count == 2
 
+    def _pool_db(self, n):
+        db = MagicMock()
+        db.execute.side_effect = [
+            _result(fetchone=_make_row()),
+            _result(
+                fetchall=[
+                    _candidate_row(uuid4(), float(i), f"osm:way/{i}") for i in range(n)
+                ]
+            ),
+        ]
+        return db
+
+    def test_returns_up_to_five_candidates_when_asked(self):
+        from app.services.gis_service import GISService
+
+        result = GISService(self._pool_db(8)).match_building(
+            lat=-1.295, lng=36.805, with_candidates=True, max_candidates=5
+        )
+
+        assert [c.external_id for c in result.candidates] == [
+            f"osm:way/{i}" for i in range(5)
+        ]
+
+    def test_max_candidates_is_clamped_to_the_limit(self):
+        from app.services.gis_service import MAX_CANDIDATES_LIMIT, GISService
+
+        result = GISService(self._pool_db(10)).match_building(
+            lat=-1.295, lng=36.805, with_candidates=True, max_candidates=50
+        )
+
+        assert len(result.candidates) == MAX_CANDIDATES_LIMIT
+
     def test_polygon_match_carries_candidates(self):
         from app.services.gis_service import GISService
 
@@ -1274,11 +1306,107 @@ class TestGISBuildingMatchEndpoint:
         redis_stub = AsyncMock()
         redis_stub.get = AsyncMock(return_value=None)
         redis_stub.set = AsyncMock(return_value=True)
+        redis_stub.incr = AsyncMock(return_value=1)
+        redis_stub.expire = AsyncMock(return_value=True)
 
         test_app.dependency_overrides[get_sync_db] = lambda: MagicMock()
         test_app.dependency_overrides[get_redis] = lambda: redis_stub
 
-        return TestClient(test_app)
+        client = TestClient(test_app)
+        client.redis_stub = redis_stub  # type: ignore[attr-defined]
+        return client
+
+    def _match(self):
+        from app.services.gis_service import BuildingMatch
+
+        return BuildingMatch(
+            building_id=_BUILDING_ID,
+            confidence=1.0,
+            distance_m=None,
+            footprint_geojson=_FOOTPRINT_GEOJSON,
+        )
+
+    def _get(self, app_client, params=None, headers=None):
+        with patch("app.api.v1.routes.gis.GISService") as MockGIS:
+            MockGIS.return_value.match_building.return_value = self._match()
+            response = app_client.get(
+                "/api/v1/gis/building/match",
+                params=params or {"lat": -1.295, "lng": 36.805},
+                headers=headers or {},
+            )
+        return response, MockGIS
+
+    def test_limit_defaults_to_three(self, app_client):
+        response, MockGIS = self._get(app_client)
+        assert response.status_code == 200
+        kwargs = MockGIS.return_value.match_building.call_args.kwargs
+        assert kwargs["max_candidates"] == 3
+
+    def test_limit_five_is_passed_to_the_service(self, app_client):
+        response, MockGIS = self._get(
+            app_client, params={"lat": -1.295, "lng": 36.805, "limit": 5}
+        )
+        assert response.status_code == 200
+        kwargs = MockGIS.return_value.match_building.call_args.kwargs
+        assert kwargs["max_candidates"] == 5
+
+    @pytest.mark.parametrize("limit", [0, 6])
+    def test_limit_outside_one_to_five_is_rejected(self, app_client, limit):
+        response, _ = self._get(
+            app_client, params={"lat": -1.295, "lng": 36.805, "limit": limit}
+        )
+        assert response.status_code == 422
+
+    def test_cache_key_includes_accuracy_and_limit(self):
+        from app.api.v1.routes.gis import _cache_key
+
+        base = _cache_key(-1.295, 36.805, None, 3)
+        assert _cache_key(-1.295, 36.805, 3.0, 3) != base
+        assert _cache_key(-1.295, 36.805, 3.0, 3) != _cache_key(-1.295, 36.805, 40.0, 3)
+        assert _cache_key(-1.295, 36.805, None, 5) != base
+
+    def test_public_caller_is_limited_per_ip(self, app_client):
+        from app.core.rate_limits import RATE_GIS_MATCH_PUBLIC_LIMIT
+
+        app_client.redis_stub.incr.return_value = RATE_GIS_MATCH_PUBLIC_LIMIT
+        assert self._get(app_client)[0].status_code == 200
+        bucket_key = app_client.redis_stub.incr.call_args[0][0]
+        assert "gis_match:ip:" in bucket_key
+
+        app_client.redis_stub.incr.return_value = RATE_GIS_MATCH_PUBLIC_LIMIT + 1
+        response, MockGIS = self._get(app_client)
+        assert response.status_code == 429
+        assert response.headers["Retry-After"] == "60"
+        MockGIS.return_value.match_building.assert_not_called()
+
+    def test_partner_key_gets_its_own_larger_limit(self, app_client, monkeypatch):
+        from app.core.config import settings
+        from app.core.rate_limits import (
+            RATE_GIS_MATCH_PARTNER_LIMIT,
+            RATE_GIS_MATCH_PUBLIC_LIMIT,
+        )
+
+        monkeypatch.setattr(settings, "PARTNER_API_KEYS", "mapper-bot:s3cret-key")
+        app_client.redis_stub.incr.return_value = RATE_GIS_MATCH_PUBLIC_LIMIT + 1
+
+        response, _ = self._get(app_client, headers={"X-API-Key": "s3cret-key"})
+
+        assert response.status_code == 200
+        bucket_key = app_client.redis_stub.incr.call_args[0][0]
+        assert "gis_match:partner:mapper-bot" in bucket_key
+
+        app_client.redis_stub.incr.return_value = RATE_GIS_MATCH_PARTNER_LIMIT + 1
+        response, _ = self._get(app_client, headers={"X-API-Key": "s3cret-key"})
+        assert response.status_code == 429
+
+    def test_unknown_api_key_is_rejected(self, app_client, monkeypatch):
+        from app.core.config import settings
+
+        monkeypatch.setattr(settings, "PARTNER_API_KEYS", "mapper-bot:s3cret-key")
+        response, MockGIS = self._get(app_client, headers={"X-API-Key": "wrong"})
+
+        assert response.status_code == 401
+        MockGIS.return_value.match_building.assert_not_called()
 
     def test_returns_200_with_building_id(self, app_client):
         from app.services.gis_service import BuildingMatch
@@ -1356,3 +1484,22 @@ class TestGISBuildingMatchEndpoint:
             params={"lat": -1.295, "lng": 999.0},
         )
         assert response.status_code == 422
+
+
+class TestPartnerApiKeysSetting:
+    def test_parses_name_key_pairs(self, monkeypatch):
+        from app.core.config import settings
+
+        monkeypatch.setattr(
+            settings, "PARTNER_API_KEYS", " bot-a:key1 , bot-b:key:with:colons,,bad"
+        )
+        assert settings.partner_api_keys == {
+            "key1": "bot-a",
+            "key:with:colons": "bot-b",
+        }
+
+    def test_empty_by_default(self, monkeypatch):
+        from app.core.config import settings
+
+        monkeypatch.setattr(settings, "PARTNER_API_KEYS", "")
+        assert settings.partner_api_keys == {}

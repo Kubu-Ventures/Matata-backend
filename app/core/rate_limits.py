@@ -71,8 +71,13 @@ RATE_MEDIA_UPLOAD: str = "20 per minute"
 # GIS endpoints
 # ---------------------------------------------------------------------------
 
-# Building footprint match: called once per report submission.
-RATE_GIS_MATCH: str = "60 per minute"
+# Building footprint match (GET /gis/building/match). Enforced with a Redis
+# fixed-window counter in the route. Callers without an API key are counted
+# per client IP; set generously because reporters on one mobile network can
+# share an IP. A partner calling with its X-API-Key gets its own bucket.
+RATE_GIS_MATCH_PUBLIC_LIMIT: int = 120
+RATE_GIS_MATCH_PARTNER_LIMIT: int = 600
+RATE_GIS_MATCH_WINDOW_SECONDS: int = 60
 
 # ---------------------------------------------------------------------------
 # Export endpoints (analyst-only, but still bounded)
