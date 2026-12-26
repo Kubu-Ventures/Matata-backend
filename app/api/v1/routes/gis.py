@@ -45,6 +45,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
 from app.api.v1.routes.auth import get_current_user
+from app.core.client_ip import get_client_ip
 from app.core.config import settings
 from app.core.dependencies import get_db, get_redis, get_sync_db
 from app.core.rate_limits import (
@@ -161,7 +162,7 @@ async def _enforce_match_rate_limit(
         bucket = f"gis_match:partner:{partner}"
         limit = RATE_GIS_MATCH_PARTNER_LIMIT
     else:
-        client_ip = request.client.host if request.client else "unknown"
+        client_ip = get_client_ip(request)
         bucket = f"gis_match:ip:{client_ip}"
         limit = RATE_GIS_MATCH_PUBLIC_LIMIT
     try:

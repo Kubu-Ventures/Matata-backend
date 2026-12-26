@@ -1,7 +1,7 @@
 # CrisisMap Frontend Integration Guide
 
 **Base URL (production):** `http://157.173.121.74:8000`
-**Interactive docs:** `http://157.173.121.74:8000/docs`
+**Interactive docs:** `http://localhost:8000/docs` on a development server (turned off in production)
 **API version prefix:** `/api/v1`
 
 All request and response bodies are JSON unless the endpoint explicitly uses `multipart/form-data`. All timestamps are ISO 8601 UTC strings. All IDs are UUIDs.
@@ -176,7 +176,7 @@ If the email belongs to a provisioned account, `role` is `analyst`, `responder`,
 
 ### 2.2b Legacy: Phone OTP (deprecated, not used by the frontend)
 
-`POST /auth/otp/send` and `POST /auth/otp/verify` (phone + SMS 6-digit code) still exist and still work, but the frontend no longer calls them. They are retained only so SMS can be brought back as a fallback without a rebuild. Do not build new flows against them. Request bodies: `{ "phone": "+254700123456" }` and `{ "phone": "+254700123456", "otp": "483920" }`; response shape is the same `{ token, refresh_token, role }`.
+`POST /auth/otp/send` and `POST /auth/otp/verify` (phone + SMS 6-digit code) are turned off and answer 404 unless the server sets `PHONE_LOGIN_ENABLED=true`. They are retained only so SMS can be brought back as a fallback without a rebuild. Do not build new flows against them. Request bodies: `{ "phone": "+254700123456" }` and `{ "phone": "+254700123456", "otp": "483920" }`; response shape is the same `{ token, refresh_token, role }`.
 
 ---
 
@@ -1570,7 +1570,8 @@ The response also includes these headers:
 | Endpoint | Limit |
 |---|---|
 | `POST /auth/privy/verify` | 10 per minute per client IP, then 429 with `Retry-After` |
-| `POST /reports` | 10 submissions per hour per session token |
+| `POST /auth/anonymous` | 120 per hour per client IP |
+| `POST /reports` | 10 submissions per hour per session token, and 120 per hour per client IP for anonymous sessions |
 | `POST /auth/otp/send` (legacy) | Per phone number (backend-enforced) |
 | `POST /auth/otp/verify` (legacy) | 5 failures per 15 minutes per phone number, then locked out |
 

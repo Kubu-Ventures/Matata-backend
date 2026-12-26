@@ -22,6 +22,7 @@ response path is short-circuited by an exception.
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+from typing import Any
 
 import structlog
 from fastapi import FastAPI, HTTPException, Request
@@ -95,6 +96,13 @@ async def _warn_if_no_building_footprints() -> None:
         logger.warning("building_footprint_check_failed", error=str(exc))
 
 
+def docs_urls(environment: str) -> dict[str, Any]:
+    """Turn off /docs, /redoc and /openapi.json in production."""
+    if environment == "production":
+        return {"docs_url": None, "redoc_url": None, "openapi_url": None}
+    return {}
+
+
 app = FastAPI(
     title="CrisisMap — Matata Backend",
     version="0.1.0",
@@ -104,6 +112,7 @@ app = FastAPI(
         "GIS building footprint matching, and analyst review workflows."
     ),
     lifespan=lifespan,
+    **docs_urls(settings.ENVIRONMENT),
 )
 
 # ---------------------------------------------------------------------------

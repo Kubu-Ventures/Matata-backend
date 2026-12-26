@@ -125,6 +125,10 @@ class RateLimitExceededError(SubmissionError):
     """The per-token submission rate limit has been exceeded."""
 
 
+class InvalidImageError(SubmissionError):
+    """The uploaded file is not an image we can read."""
+
+
 class ModerationRejectionError(SubmissionError):
     """The submitted image was rejected by the content moderation gate.
 
@@ -188,6 +192,14 @@ def _hash_token(token: str) -> str:
 # ---------------------------------------------------------------------------
 # Rate limit helper
 # ---------------------------------------------------------------------------
+
+
+def _compress_or_reject(image_bytes: bytes) -> tuple[bytes, str]:
+    """Compress an upload, raising InvalidImageError if it is not an image."""
+    try:
+        return compress_image(image_bytes)
+    except ValueError as exc:
+        raise InvalidImageError("The photo could not be read.") from exc
 
 
 async def _check_rate_limit(token_hash: str, redis: Redis) -> None:
@@ -342,6 +354,7 @@ async def create_report(
 
     Raises:
         RateLimitExceededError:   Reporter has exceeded 10 submissions/hour.
+        InvalidImageError:        The upload is not a readable image.
         ModerationRejectionError: Image failed Stage 2 content moderation.
         SubmissionError:          Other submission-layer failure.
     """
@@ -364,6 +377,10 @@ async def create_report(
 
     # ── 4. Stage 2 moderation + storage ─────────────────────────────────────
     if image_bytes:
+        # Compress first: it also proves the file is a readable image, which
+        # the moderation provider expects. Nothing is stored yet.
+        compressed_bytes, image_content_type = _compress_or_reject(image_bytes)
+
         # CRITICAL: check before store — spec §8.2 principle.
         mod_result = await _moderation.moderate(image_bytes)
 
@@ -390,11 +407,10 @@ async def create_report(
             # Generic message — do NOT disclose which category triggered rejection.
             raise ModerationRejectionError("Image could not be accepted")
 
-        # Moderation passed — compress before writing to storage.
         # Moderation ran on the original bytes for maximum fidelity; the
-        # perceptual hash is computed later by the AI worker on the stored
-        # (compressed) image.
-        image_bytes, image_content_type = compress_image(image_bytes)
+        # compressed copy is what gets stored, and the AI worker computes the
+        # perceptual hash from it later.
+        image_bytes = compressed_bytes
 
         # We need a report ID for the object key, so generate one now.
         import uuid as _uuid
@@ -541,6 +557,7 @@ async def add_photo_to_report(
     Raises:
         ReportNotFoundError:      Report does not exist.
         ReportOwnershipError:     Report belongs to a different token.
+        InvalidImageError:        The upload is not a readable image.
         ModerationRejectionError: Image failed Stage 2 moderation.
         SubmissionError:          Other failure.
     """
@@ -567,6 +584,8 @@ async def add_photo_to_report(
     # ── 2. Stage 2 moderation ───────────────────────────────────────────────
     # ``photo_phash`` is not written here — the AI job the caller dispatches
     # after commit is the single writer, hashing the stored compressed image.
+    # Compressing first also proves the file is a readable image.
+    compressed_bytes, image_content_type = _compress_or_reject(image_bytes)
     mod_result = await _moderation.moderate(image_bytes)
 
     if not mod_result.passed:
@@ -584,9 +603,9 @@ async def add_photo_to_report(
         await db.flush()
         raise ModerationRejectionError("Image could not be accepted")
 
-    # ── 3. Compress then upload ───────────────────────────────────────────────
+    # ── 3. Upload the compressed copy ─────────────────────────────────────────
     # Moderation ran on the original bytes for maximum fidelity.
-    image_bytes, image_content_type = compress_image(image_bytes)
+    image_bytes = compressed_bytes
 
     try:
         photo_url = await _storage.upload_image(

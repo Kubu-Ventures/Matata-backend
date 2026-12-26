@@ -216,6 +216,9 @@ All variables must be present in `.env` for production. Defaults shown where saf
 | `REDIS_URL` | ✅ | Redis connection string | `redis://redis:6379` |
 | `ALLOWED_ORIGINS` | ✅ | Comma-separated CORS origins | `https://app.example.com` |
 | `ENVIRONMENT` | ✅ | Runtime environment name | `production` |
+| `ANONYMOUS_SESSIONS_PER_IP_PER_HOUR` | — | New anonymous sessions per IP per hour (0 = off). The proxy must set `X-Forwarded-For` | `120` |
+| `ANONYMOUS_REPORTS_PER_IP_PER_HOUR` | — | Anonymous reports per IP per hour (0 = off) | `120` |
+| `PHONE_LOGIN_ENABLED` | — | Turns on the unused phone login | `false` |
 | `LOG_LEVEL` | — | Logging verbosity | `info` |
 | `WEB_CONCURRENCY` | — | Gunicorn worker count | `9` (4-vCPU server) |
 | `POSTGRES_USER` | ✅ | Database username | `matata` |

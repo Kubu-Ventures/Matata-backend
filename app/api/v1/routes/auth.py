@@ -25,6 +25,8 @@ from pydantic import BaseModel, Field, field_validator
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.client_ip import get_client_ip
+from app.core.config import settings
 from app.core.dependencies import get_db, get_redis
 from app.core.i18n import LocalisedHTTPException, get_locale, get_message
 from app.core.rate_limits import (
@@ -291,6 +293,12 @@ def _auth_error_to_http(exc: AuthError, lang: str = "en") -> HTTPException:
     )
 
 
+def require_phone_login() -> None:
+    """Hide the unused phone login unless PHONE_LOGIN_ENABLED is set."""
+    if not settings.PHONE_LOGIN_ENABLED:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not Found")
+
+
 # ---------------------------------------------------------------------------
 # Endpoints
 # ---------------------------------------------------------------------------
@@ -304,17 +312,37 @@ def _auth_error_to_http(exc: AuthError, lang: str = "en") -> HTTPException:
     description=(
         "Issues a short-lived JWT with role ``anonymous_reporter``. "
         "No request body is required. No personally identifiable information "
-        "is collected or stored."
+        "is collected or stored. Rate limited per client IP."
     ),
 )
-async def issue_anonymous_token() -> AnonymousTokenResponse:
+async def issue_anonymous_token(
+    request: Request,
+    redis: Redis = Depends(get_redis),
+    lang: str = Depends(get_locale),
+) -> AnonymousTokenResponse:
     """Issue an anonymous session token (zero-friction, no registration)."""
+    try:
+        await auth_service.check_ip_rate_limit(
+            redis,
+            action="anonymous_session",
+            client_ip=get_client_ip(request),
+            limit=settings.ANONYMOUS_SESSIONS_PER_IP_PER_HOUR,
+            window_seconds=3600,
+        )
+    except RateLimitedError as exc:
+        raise LocalisedHTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            message_key="errors.rate_limit_exceeded",
+            lang=lang,
+            headers={"Retry-After": "3600"},
+        ) from exc
     token = await auth_service.issue_anonymous_token()
     return AnonymousTokenResponse(session_token=token)
 
 
 @router.post(
     "/otp/send",
+    dependencies=[Depends(require_phone_login)],
     response_model=MessageResponse,
     status_code=status.HTTP_200_OK,
     summary="Send OTP to phone number",
@@ -345,6 +373,7 @@ async def send_otp(
 
 @router.post(
     "/otp/verify",
+    dependencies=[Depends(require_phone_login)],
     response_model=TokenResponse,
     status_code=status.HTTP_200_OK,
     summary="Verify OTP and issue JWT",
@@ -407,7 +436,7 @@ async def verify_privy(
     lang: str = Depends(get_locale),
 ) -> TokenResponse:
     """Verify Privy access + identity tokens and return an access + refresh pair."""
-    client_ip = request.client.host if request.client else "unknown"
+    client_ip = get_client_ip(request)
     try:
         await auth_service.check_rate_limit(
             redis,

@@ -55,6 +55,9 @@ class Settings(BaseSettings):
     PRIVY_VERIFICATION_KEY: str = ""
 
     # ── SMS gateway ───────────────────────────────────────────────────────────
+    # Phone login is unused (Privy email login replaced it). While this is
+    # false, /auth/otp/* and the voice OTP callback answer 404.
+    PHONE_LOGIN_ENABLED: bool = False
     SMS_GATEWAY: str = "console"  # console | africastalking
     AFRICASTALKING_API_KEY: str = ""
     AFRICASTALKING_USERNAME: str = ""
@@ -156,6 +159,13 @@ class Settings(BaseSettings):
     # Reports one reporter token may submit per hour (spec §5.4 sets 10).
     # Raise it temporarily for field tests where one phone files many reports.
     REPORT_SUBMISSIONS_PER_HOUR: int = 10
+
+    # Per-IP hourly limits on new anonymous sessions and on reports sent from
+    # anonymous sessions, so nobody can flood the map by opening new sessions.
+    # Generous because many phones on one mobile network or training Wi-Fi
+    # share an address. 0 turns a limit off.
+    ANONYMOUS_SESSIONS_PER_IP_PER_HOUR: int = 120
+    ANONYMOUS_REPORTS_PER_IP_PER_HOUR: int = 120
 
     # Days a report photo is kept before the retention sweep deletes it from
     # storage (app/workers/retention_tasks.py). 0 keeps photos indefinitely
