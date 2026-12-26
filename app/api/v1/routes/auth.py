@@ -440,7 +440,9 @@ async def verify_privy(
     summary="Rotate refresh token",
     description=(
         "Invalidates the supplied refresh token and issues a new access token + "
-        "refresh token pair. Each refresh token is single-use."
+        "refresh token pair. Each refresh token is single-use, "
+        "except that it works once more within a short grace period (60 seconds "
+        "by default) in case the first reply never arrived."
     ),
 )
 async def refresh_token(
