@@ -1499,6 +1499,30 @@ class TestGetReportPhotoRoute:
         assert resp.content == b"\xff\xd8\xff\xe0fakejpeg"
         fake_storage.download_image.assert_awaited_once_with(key)
 
+    @pytest.mark.parametrize("state", ["processing", "ai_processing_failed"])
+    def test_unchecked_photo_cannot_be_opened(self, mock_redis, state):
+        from fastapi.testclient import TestClient
+
+        from app.api.v1.routes import analyst as analyst_routes
+        from app.models.enums import PhotoStatus
+        from app.services import analyst_service
+
+        analyst_user = {"sub": "a" * 64, "role": "analyst", "tier": 0}
+        client = TestClient(_make_app(analyst_user, mock_redis))
+        report_id = uuid4()
+        detail = self._detail(report_id, photo_url="reports/a/b.jpg").model_copy(
+            update={"photo_status": PhotoStatus(state)}
+        )
+        with (
+            patch.object(
+                analyst_service, "get_report_detail", new=AsyncMock(return_value=detail)
+            ),
+            patch.object(analyst_routes, "get_storage_service") as storage,
+        ):
+            resp = client.get(f"/api/v1/analyst/reports/{report_id}/photo")
+        assert resp.status_code == 404
+        storage.assert_not_called()
+
     def test_returns_404_when_storage_raises(self, mock_redis):
         from fastapi.testclient import TestClient
 

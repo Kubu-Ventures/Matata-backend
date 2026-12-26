@@ -109,7 +109,7 @@ Use `require_role(Role.analyst)` from `app/api/v1/routes/auth.py` as a FastAPI d
 2. Hash reporter token
 3. Redis rate limit (10 submissions/hour per token)
 4. Stage-2 moderation (synchronous, before storage)
-5. pHash computation + S3/MinIO upload
+5. Compression + S3/MinIO upload (the AI worker computes the pHash and hides faces/ID documents via `photo_privacy_service`)
 6. DB insert + audit log
 7. Publish to `gis` and `ai` Celery queues
 
@@ -134,6 +134,7 @@ Every external dependency has a mock/stub default safe for dev and CI:
 | `SMS_GATEWAY` | `console`, `africastalking` | `console` |
 | `EMAIL_PROVIDER` | `console`, `smtp` | `console` |
 | `MODERATION_PROVIDER` | `mock`, `rekognition` | `mock` |
+| `PHOTO_PRIVACY_PROVIDER` | `mock`, `local` | `mock` |
 | `STORAGE_BACKEND` | `mock`, `s3` | `mock` |
 | `VISION_PROVIDER` | `mock`, `openai`, `anthropic`, `ollama` | `mock` |
 | `GEOCODING_PROVIDER` | `nominatim`, `google`, `mock` | `nominatim` |

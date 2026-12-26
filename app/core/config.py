@@ -99,6 +99,12 @@ class Settings(BaseSettings):
     # MODERATION_PROVIDER=rekognition — AWS Rekognition; Free Tier: 5k images/month.
     MODERATION_PROVIDER: str = "mock"
 
+    # ── Photo privacy (faces and identity documents) ──────────────────────────
+    # PHOTO_PRIVACY_PROVIDER=mock  — photos are stored unchanged (default, dev/CI).
+    # PHOTO_PRIVACY_PROVIDER=local — the AI worker hides faces and ID documents, on
+    #                                this server (needs the tesseract binary).
+    PHOTO_PRIVACY_PROVIDER: str = "mock"
+
     # ── Object storage (S3 / MinIO / Cloudflare R2) ───────────────────────────
     # STORAGE_BACKEND=mock — in-memory, no credentials needed (default, dev/CI).
     # STORAGE_BACKEND=s3   — AWS S3, MinIO, or any S3-compatible service.

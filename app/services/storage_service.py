@@ -69,7 +69,7 @@ from __future__ import annotations
 
 import logging
 import uuid
-from typing import Protocol, runtime_checkable
+from typing import Optional, Protocol, runtime_checkable
 
 from app.core.config import settings
 
@@ -99,6 +99,7 @@ class StorageService(Protocol):
         report_id: str,
         image_bytes: bytes,
         content_type: str = "image/jpeg",
+        object_key: Optional[str] = None,
     ) -> str:
         """Upload *image_bytes* and return the object key.
 
@@ -107,6 +108,7 @@ class StorageService(Protocol):
                           first path component of the object key.
             image_bytes:  Raw image binary.
             content_type: MIME type (default ``image/jpeg``).
+            object_key:   Existing key to overwrite; a new one is made if omitted.
 
         Returns:
             Object key (e.g. ``reports/<report_id>/<uuid>.jpg``).
@@ -176,9 +178,10 @@ class MockStorageService:
         report_id: str,
         image_bytes: bytes,
         content_type: str = "image/jpeg",  # noqa: ARG002
+        object_key: Optional[str] = None,
     ) -> str:
         """Store bytes in memory and return the generated key."""
-        object_key = f"reports/{report_id}/{uuid.uuid4()}.jpg"
+        object_key = object_key or f"reports/{report_id}/{uuid.uuid4()}.jpg"
         self.store[object_key] = image_bytes
         logger.debug(
             "MockStorageService: stored %d bytes at %s", len(image_bytes), object_key
@@ -262,6 +265,7 @@ class S3StorageService:
         report_id: str,
         image_bytes: bytes,
         content_type: str = "image/jpeg",
+        object_key: Optional[str] = None,
     ) -> str:
         """Upload *image_bytes* to S3-compatible storage with AES-256 encryption.
 
@@ -284,7 +288,7 @@ class S3StorageService:
                 "Install it with: pip install aiobotocore"
             ) from exc
 
-        object_key = self._make_key(report_id)
+        object_key = object_key or self._make_key(report_id)
         session = aiobotocore.session.get_session()
         try:
             async with session.create_client("s3", **self._client_kwargs()) as client:

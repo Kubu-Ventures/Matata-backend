@@ -4,7 +4,10 @@ WORKDIR /app
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 # Upgrade OS packages to pick up latest security patches
-RUN apt-get update && apt-get upgrade -y && rm -rf /var/lib/apt/lists/*
+# tesseract-ocr reads text in photos for the ID document check
+RUN apt-get update && apt-get upgrade -y \
+    && apt-get install -y --no-install-recommends tesseract-ocr \
+    && rm -rf /var/lib/apt/lists/*
 
 # ── Development ───────────────────────────────────────────────
 FROM base AS development

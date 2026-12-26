@@ -380,6 +380,35 @@ def _download_image(object_key: str) -> bytes:
         ) from exc
 
 
+def _hide_personal_details(
+    report_id: str, object_key: str, image_bytes: bytes
+) -> bytes:
+    """Hide faces and ID documents, overwriting the stored photo if any are found.
+
+    Raises:
+        PhotoPrivacyError: The face check could not run.
+        VisionAPIError: The hidden version could not be saved.
+
+    Either way the task retries and the unhidden photo goes no further.
+    """
+    from app.services.photo_privacy_service import hide_personal_details
+    from app.services.storage_service import get_storage_service
+
+    hidden = hide_personal_details(image_bytes)
+    if hidden is None:
+        return image_bytes
+    try:
+        asyncio.run(
+            get_storage_service().upload_image(report_id, hidden, object_key=object_key)
+        )
+    except Exception as exc:
+        raise VisionAPIError(
+            f"Could not save hidden photo: {type(exc).__name__}"
+        ) from exc
+    logger.info("Saved the photo of report %s with personal details hidden", report_id)
+    return hidden
+
+
 # ---------------------------------------------------------------------------
 # Perceptual hash computation
 # ---------------------------------------------------------------------------
@@ -539,6 +568,10 @@ def _process_report_image_impl(
         # NOTE: photo_url is a storage object key, not an HTTP URL — resolved
         # via the StorageService (see _download_image docstring).
         image_bytes = _download_image(photo_url)
+
+        # Hide faces and ID documents first, so neither the vision provider nor an
+        # analyst sees them. Safe to repeat on a retry.
+        image_bytes = _hide_personal_details(str(_report_id), photo_url, image_bytes)
 
         # Store the perceptual hash before the vision call: duplicate scoring
         # needs it even when the provider fails or rates the image unusable.

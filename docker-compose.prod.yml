@@ -200,6 +200,7 @@ services:
       # that may be set in .env (which would not resolve inside the container).
       OLLAMA_BASE_URL: "http://ollama:11434"
       OLLAMA_VISION_MODEL: "${OLLAMA_VISION_MODEL:-llava}"
+      PHOTO_PRIVACY_PROVIDER: "local"  # Hide faces and ID documents in photos
     depends_on:
       postgres:
         condition: service_healthy
