@@ -484,6 +484,49 @@ def _publish_photo_request_notification(report_id: str, db: Session) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _stop_if_photo_changed(
+    db: Session, report_id: str, photo_url: str
+) -> Optional[dict]:
+    """Stop when the reporter removed or replaced the photo during this run.
+
+    Deletes the old file, which hiding faces may just have saved again, and
+    returns the task result to stop with. Returns None if nothing changed. A
+    replacement has its own AI task, which completes the duplicate-scoring
+    step; a removal has none, so the step is completed here.
+    """
+    from app.services.storage_service import get_storage_service
+
+    row = db.execute(
+        text("SELECT photo_url FROM report WHERE id = :report_id"),
+        {"report_id": report_id},
+    ).fetchone()
+    current = row.photo_url if row is not None else None
+    if current == photo_url:
+        return None
+
+    in_use = db.execute(
+        text("SELECT 1 FROM report WHERE photo_url = :key LIMIT 1"), {"key": photo_url}
+    ).fetchone()
+    if in_use is None:
+        try:
+            asyncio.run(get_storage_service().delete_image(photo_url))
+        except Exception as exc:
+            raise VisionAPIError(
+                f"Could not delete a removed photo: {type(exc).__name__}"
+            ) from exc
+    logger.info("AI task: the photo of report %s changed — stopping", report_id)
+    if current is None:
+        mark_step_done_and_maybe_dispatch(report_id)
+    return {
+        "photo_status": "photo_changed",
+        "ai_quality_score": None,
+        "ai_severity_prediction": None,
+        "ai_confidence": None,
+        "ai_divergence": None,
+        "photo_phash": None,
+    }
+
+
 def _process_report_image_impl(
     report_id: str,
     vision_provider: Optional[VisionProvider] = None,
@@ -573,14 +616,24 @@ def _process_report_image_impl(
         # analyst sees them. Safe to repeat on a retry.
         image_bytes = _hide_personal_details(str(_report_id), photo_url, image_bytes)
 
+        if stale := _stop_if_photo_changed(db, str(_report_id), photo_url):
+            return stale
+
         # Store the perceptual hash before the vision call: duplicate scoring
         # needs it even when the provider fails or rates the image unusable.
         # Retries recompute the same value, so the write is idempotent.
         photo_phash = _compute_phash(image_bytes)
         if photo_phash is not None:
             db.execute(
-                text("UPDATE report SET photo_phash = :phash WHERE id = :report_id"),
-                {"phash": photo_phash, "report_id": str(_report_id)},
+                text(
+                    "UPDATE report SET photo_phash = :phash "
+                    "WHERE id = :report_id AND photo_url = :photo_url"
+                ),
+                {
+                    "phash": photo_phash,
+                    "report_id": str(_report_id),
+                    "photo_url": photo_url,
+                },
             )
             db.commit()
 
@@ -604,6 +657,9 @@ def _process_report_image_impl(
             result.ai_confidence,
         )
 
+        if stale := _stop_if_photo_changed(db, str(_report_id), photo_url):
+            return stale
+
         # ── 4. Handle unusable image (Stage 3.1) ──────────────────────────────
         if result.quality_flag == "unusable":
             # Unusable image → critical priority: no reliable AI data at all.
@@ -625,13 +681,14 @@ def _process_report_image_impl(
                         photo_status     = :photo_status,
                         review_priority  = :priority,
                         updated_at       = CURRENT_TIMESTAMP
-                    WHERE id = :report_id
+                    WHERE id = :report_id AND photo_url = :photo_url
                 """),
                 {
                     "score": result.quality_score,
                     "photo_status": "insufficient_quality",
                     "priority": priority,
                     "report_id": str(_report_id),
+                    "photo_url": photo_url,
                 },
             )
             _publish_photo_request_notification(str(_report_id), db)
@@ -689,7 +746,7 @@ def _process_report_image_impl(
                     photo_status            = :photo_status,
                     review_priority         = :priority,
                     updated_at              = CURRENT_TIMESTAMP
-                WHERE id = :report_id
+                WHERE id = :report_id AND photo_url = :photo_url
             """),
             {
                 "quality_score": result.quality_score,
@@ -700,6 +757,7 @@ def _process_report_image_impl(
                 "photo_status": "accepted",
                 "priority": priority,
                 "report_id": str(_report_id),
+                "photo_url": photo_url,
             },
         )
         db.commit()
@@ -841,6 +899,7 @@ def process_report_image(
                                 review_priority = 'critical',
                                 updated_at      = CURRENT_TIMESTAMP
                             WHERE id = :report_id
+                              AND photo_url IS NOT NULL
                         """),
                         {
                             "photo_status": "ai_processing_failed",

@@ -50,6 +50,14 @@ checked first. The checks can miss faces that are turned away, covered or very
 small, and documents that are blurred, handwritten or not in English. They
 apply to new photos only.
 
+## Reporters and their own photo
+
+A reporter can view the photo on their own report once faces and ID documents
+are hidden, and remove it until an analyst has reviewed the report. Removing it
+deletes the file, its fingerprint and the AI results; the report stays. A
+replaced photo is deleted too. A photo that a merge copied from someone else's
+report is never shown to the reporter.
+
 ## Photo retention
 
 `app/workers/retention_tasks.py` runs daily on Celery beat. For every photo

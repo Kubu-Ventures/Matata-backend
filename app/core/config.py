@@ -160,6 +160,9 @@ class Settings(BaseSettings):
     # Raise it temporarily for field tests where one phone files many reports.
     REPORT_SUBMISSIONS_PER_HOUR: int = 10
 
+    # Photos a reporter may send for one report per hour, replacements included.
+    REPORT_PHOTO_UPLOADS_PER_HOUR: int = 5
+
     # Per-IP hourly limits on new anonymous sessions and on reports sent from
     # anonymous sessions, so nobody can flood the map by opening new sessions.
     # Generous because many phones on one mobile network or training Wi-Fi

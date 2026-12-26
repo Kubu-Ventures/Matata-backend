@@ -75,7 +75,11 @@ from app.models.enums import (
 from app.models.report import Report
 from app.services.image_service import compress_image
 from app.services.moderation_service import ModerationProvider, get_moderation_provider
-from app.services.storage_service import StorageService, get_storage_service
+from app.services.storage_service import (
+    StorageError,
+    StorageService,
+    get_storage_service,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -110,6 +114,9 @@ def _rate_limit_key(token_hash: str) -> str:
 
 # Field max lengths as specified in §13.3 and §6.2.
 _MAX_LANDMARK = 500
+
+# Reports no analyst has decided on yet.
+_OPEN_STATUSES = (ReportStatus.pending, ReportStatus.pending_merge_review)
 _MAX_PRESSING_NEEDS = 1000
 
 # ---------------------------------------------------------------------------
@@ -127,6 +134,14 @@ class RateLimitExceededError(SubmissionError):
 
 class InvalidImageError(SubmissionError):
     """The uploaded file is not an image we can read."""
+
+
+class PhotoNotFoundError(SubmissionError):
+    """The reporter has no photo here that they can see."""
+
+
+class PhotoLockedError(SubmissionError):
+    """The report was already reviewed, so its photo can no longer be removed."""
 
 
 class ModerationRejectionError(SubmissionError):
@@ -230,6 +245,16 @@ async def _check_rate_limit(token_hash: str, redis: Redis) -> None:
             count,
         )
         raise RateLimitExceededError(f"Maximum {limit} submissions per hour exceeded.")
+
+
+async def _check_photo_upload_limit(report_id: UUID, redis: Redis) -> None:
+    """Limit photo uploads per report; each one costs an AI check."""
+    key = f"{_NS}:photo_rate:{report_id}"
+    count = await redis.incr(key)
+    if count == 1:
+        await redis.expire(key, _RATE_LIMIT_WINDOW_SECONDS)
+    if count > settings.REPORT_PHOTO_UPLOADS_PER_HOUR:
+        raise RateLimitExceededError("Too many photos sent for this report.")
 
 
 # ---------------------------------------------------------------------------
@@ -519,6 +544,7 @@ async def add_photo_to_report(
     redis: Redis,
     moderation_provider: Optional[ModerationProvider] = None,
     storage_service: Optional[StorageService] = None,
+    replaced_keys: Optional[list[str]] = None,
 ) -> Report:
     """Attach a photo to an existing report (offline sync path).
 
@@ -550,6 +576,9 @@ async def add_photo_to_report(
         redis:              Async Redis client.
         moderation_provider: Injected for testing.
         storage_service:    Injected for testing.
+        replaced_keys:      Filled with the key of the photo this one replaces,
+                            for the caller to delete after committing. Left
+                            empty once an analyst has reviewed the report.
 
     Returns:
         The updated ``Report`` ORM instance.
@@ -557,6 +586,7 @@ async def add_photo_to_report(
     Raises:
         ReportNotFoundError:      Report does not exist.
         ReportOwnershipError:     Report belongs to a different token.
+        RateLimitExceededError:   Too many photos sent for this report.
         InvalidImageError:        The upload is not a readable image.
         ModerationRejectionError: Image failed Stage 2 moderation.
         SubmissionError:          Other failure.
@@ -577,6 +607,8 @@ async def add_photo_to_report(
             token_hash[:8],
         )
         raise ReportOwnershipError("You do not have permission to update this report.")
+
+    await _check_photo_upload_limit(report_id, redis)
 
     _moderation = moderation_provider or get_moderation_provider()
     _storage = storage_service or get_storage_service()
@@ -617,6 +649,9 @@ async def add_photo_to_report(
         raise SubmissionError("Photo upload failed. Please try again.") from exc
 
     # ── 4. Update record ─────────────────────────────────────────────────────
+    had_photo = bool(report.photo_url)
+    if had_photo and replaced_keys is not None and report.status in _OPEN_STATUSES:
+        replaced_keys.append(str(report.photo_url))
     report.photo_url = photo_url
     report.photo_status = PhotoStatus.processing
 
@@ -627,8 +662,7 @@ async def add_photo_to_report(
         actor_id_hash=token_hash,
         record_id=report_id,
         before_state={
-            "photo_url": None,
-            "photo_status": PhotoStatus.pending.value,
+            "has_photo": had_photo,
         },
         after_state={
             "photo_url": photo_url,
@@ -647,6 +681,108 @@ async def add_photo_to_report(
         token_hash[:8],
     )
     return report
+
+
+def _is_own_photo(report: Report) -> bool:
+    """False when a merge copied another reporter's photo onto this report."""
+    return bool(report.photo_url) and f"/{report.id}/" in str(report.photo_url)
+
+
+async def get_own_photo(
+    *, report_id: UUID, reporter_token: str, db: AsyncSession
+) -> bytes:
+    """Return the reporter's own photo, once faces and ID documents are hidden.
+
+    Raises:
+        ReportNotFoundError:  Report does not exist.
+        ReportOwnershipError: Report belongs to a different token.
+        PhotoNotFoundError:   No photo of theirs, or it is not checked yet.
+    """
+    report = await get_own_report(
+        report_id=report_id, reporter_token=reporter_token, db=db
+    )
+    if not _is_own_photo(report):
+        raise PhotoNotFoundError("This report has no photo.")
+    if report.photo_status in (
+        PhotoStatus.processing,
+        PhotoStatus.ai_processing_failed,
+    ):
+        raise PhotoNotFoundError("This photo has not been checked yet.")
+    try:
+        return await get_storage_service().download_image(str(report.photo_url))
+    except StorageError as exc:
+        raise PhotoNotFoundError("The photo could not be loaded.") from exc
+
+
+async def remove_own_photo(
+    *, report_id: UUID, reporter_token: str, db: AsyncSession
+) -> str:
+    """Delete the reporter's photo and everything derived from it.
+
+    The report itself stays. The file goes first, so a storage failure leaves
+    the report unchanged and the reporter can try again.
+
+    Returns:
+        The deleted storage key. The caller commits, then passes it to
+        ``delete_photo_if_unused`` in case the AI worker re-saved it meanwhile.
+
+    Raises:
+        ReportNotFoundError:  Report does not exist.
+        ReportOwnershipError: Report belongs to a different token.
+        PhotoNotFoundError:   The report has no photo of theirs.
+        PhotoLockedError:     An analyst has already reviewed the report.
+        SubmissionError:      Storage could not delete the file.
+    """
+    token_hash = _hash_token(reporter_token)
+    # Locked so an analyst cannot verify the report half way through.
+    result = await db.execute(
+        sa.select(Report).where(Report.id == report_id).with_for_update()
+    )
+    report = result.scalar_one_or_none()
+    if report is None:
+        raise ReportNotFoundError(f"Report {report_id} not found.")
+    if report.reporter_token_hash != token_hash:
+        raise ReportOwnershipError("You do not have permission to update this report.")
+    if not _is_own_photo(report):
+        raise PhotoNotFoundError("This report has no photo.")
+    if report.status not in _OPEN_STATUSES:
+        raise PhotoLockedError("This report has already been reviewed.")
+
+    key = str(report.photo_url)
+    try:
+        await get_storage_service().delete_image(key)
+    except StorageError as exc:
+        raise SubmissionError("The photo could not be deleted.") from exc
+
+    report.photo_url = None
+    report.photo_phash = None
+    report.photo_status = PhotoStatus.pending
+    report.ai_severity_prediction = None
+    report.ai_confidence = None
+    report.ai_quality_score = None
+    report.ai_divergence = None
+    await _write_audit_log(
+        db=db,
+        operation="report.photo_removed",
+        actor_id_hash=token_hash,
+        record_id=report_id,
+        before_state={"has_photo": True},
+        after_state={"has_photo": False},
+    )
+    await db.flush()
+    return key
+
+
+async def delete_photo_if_unused(key: str, db: AsyncSession) -> None:
+    """Delete a stored photo that no report points at. Never raises."""
+    try:
+        result = await db.execute(
+            sa.select(Report.id).where(Report.photo_url == key).limit(1)
+        )
+        if result.scalar_one_or_none() is None:
+            await get_storage_service().delete_image(key)
+    except Exception as exc:  # noqa: BLE001
+        logger.error("Could not delete an unused photo: %s", type(exc).__name__)
 
 
 async def list_own_reports(

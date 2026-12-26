@@ -1572,6 +1572,7 @@ The response also includes these headers:
 | `POST /auth/privy/verify` | 10 per minute per client IP, then 429 with `Retry-After` |
 | `POST /auth/anonymous` | 120 per hour per client IP |
 | `POST /reports` | 10 submissions per hour per session token, and 120 per hour per client IP for anonymous sessions |
+| `PATCH /reports/{id}/photo` | 5 per hour per report |
 | `POST /auth/otp/send` (legacy) | Per phone number (backend-enforced) |
 | `POST /auth/otp/verify` (legacy) | 5 failures per 15 minutes per phone number, then locked out |
 
@@ -1837,6 +1838,8 @@ async function apiFetch(url, options = {}) {
 | POST | `/api/v1/reports` | Token | Submit damage report |
 | GET | `/api/v1/reports/{id}` | Token | View own report |
 | PATCH | `/api/v1/reports/{id}/photo` | Token | Upload photo (offline sync) |
+| GET | `/api/v1/reports/{id}/photo` | Token | View the photo on your own report, once faces and ID documents are hidden (404 until then) |
+| DELETE | `/api/v1/reports/{id}/photo` | Token | Remove the photo from your own report (204). 409 once an analyst has reviewed it |
 
 ### Public stats endpoints
 
