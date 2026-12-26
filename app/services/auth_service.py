@@ -134,6 +134,11 @@ def _refresh_key(token_id: str) -> str:
     return f"{_NS}:refresh:{token_id}"
 
 
+def _refresh_grace_key(token_id: str) -> str:
+    """Redis key for a just-rotated refresh token still in its grace period."""
+    return f"{_NS}:refresh_grace:{token_id}"
+
+
 def _denylist_key(jti: str) -> str:
     """Redis key for a revoked access token (denylist entry)."""
     return f"{_NS}:denylist:{jti}"
@@ -949,6 +954,17 @@ async def _issue_refresh_token(
     return token_id
 
 
+async def _take(redis: Redis, key: str) -> str | bytes | None:
+    """Atomically read and delete *key*, so its value is handed out once."""
+    try:
+        return await redis.getdel(key)
+    except AttributeError:  # pragma: no cover - very old redis-py / test stub
+        raw = await redis.get(key)
+        if raw is not None:
+            await redis.delete(key)
+        return raw
+
+
 async def rotate_refresh_token(refresh_token: str, redis: Redis) -> tuple[str, str]:
     """Invalidate the supplied refresh token and return a new token pair.
 
@@ -958,6 +974,12 @@ async def rotate_refresh_token(refresh_token: str, redis: Redis) -> tuple[str, s
     gets ``None`` and is rejected.  Presenting a token that no longer exists
     (after logout, a previous rotation, or a replay attempt) raises
     ``InvalidTokenError`` and logs a security signal.
+
+    One exception: a phone can lose signal after we rotate but before our
+    reply arrives, leaving it with only the old token.  For
+    ``REFRESH_TOKEN_GRACE_SECONDS`` the old token is therefore accepted one
+    more time.  That second use is atomic too, is logged, and does not start
+    another grace period.
 
     Args:
         refresh_token: The opaque token issued during OTP / Privy verification
@@ -974,12 +996,15 @@ async def rotate_refresh_token(refresh_token: str, redis: Redis) -> tuple[str, s
 
     key = _refresh_key(refresh_token)
     # Atomic read+delete — the old token is consumed exactly once.
-    try:
-        raw = await redis.getdel(key)
-    except AttributeError:  # pragma: no cover - very old redis-py / test stub
-        raw = await redis.get(key)
+    raw = await _take(redis, key)
+    grace_seconds = settings.REFRESH_TOKEN_GRACE_SECONDS
+    if raw is not None:
+        if grace_seconds > 0:
+            await redis.set(_refresh_grace_key(refresh_token), raw, ex=grace_seconds)
+    elif grace_seconds > 0:
+        raw = await _take(redis, _refresh_grace_key(refresh_token))
         if raw is not None:
-            await redis.delete(key)
+            logger.warning("Refresh token reused within its grace period.")
     if raw is None:
         logger.warning(
             "Refresh token rejected: not found (logout, prior rotation, or "

@@ -26,6 +26,9 @@ class Settings(BaseSettings):
     JWT_ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 60
     REFRESH_TOKEN_EXPIRE_DAYS: int = 30
+    # A just-used refresh token works once more for this long, in case the
+    # phone lost signal before the reply arrived. 0 turns this off.
+    REFRESH_TOKEN_GRACE_SECONDS: int = 60
 
     # ── Identifier hashing ───────────────────────────────────────────────────
     # Minimum 32 random bytes, base64-encoded.  Used to salt SHA-256 hashes of

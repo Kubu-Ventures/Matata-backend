@@ -66,7 +66,7 @@ Both headers are equivalent. Use `Authorization: Bearer` as the default. Use `X-
 | Access token (reporter / analyst) | 60 minutes | Call `POST /auth/refresh` |
 | Refresh token | 30 days | User must log in again via Privy email OTP |
 
-Tokens are single-use for refresh rotation. Every call to `POST /auth/refresh` invalidates the old refresh token and returns a new one. Store the new refresh token immediately.
+Tokens are single-use for refresh rotation. Every call to `POST /auth/refresh` invalidates the old refresh token and returns a new one. If the reply is lost, the old token works once more for `REFRESH_TOKEN_GRACE_SECONDS` (60 by default). Store the new refresh token immediately.
 
 ### Role Values Embedded in Tokens
 

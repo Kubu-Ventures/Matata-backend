@@ -296,6 +296,62 @@ class TestRotateRefreshToken:
         redis.get.assert_not_awaited()
         redis.delete.assert_not_awaited()
 
+    @staticmethod
+    def _fake_redis():
+        """In-memory stand-in; ``ttl`` records each key's expiry."""
+        store, ttl = {}, {}
+
+        async def _set(key, value, ex=None):
+            store[key], ttl[key] = value, ex
+
+        async def _getdel(key):
+            return store.pop(key, None)
+
+        redis = AsyncMock()
+        redis.set = AsyncMock(side_effect=_set)
+        redis.getdel = AsyncMock(side_effect=_getdel)
+        return redis, store, ttl
+
+    @pytest.mark.asyncio
+    async def test_old_token_works_once_more_in_grace_period(self):
+        """The reply to a rotation can be lost on a weak connection."""
+        from app.services.auth_service import (
+            InvalidTokenError,
+            _refresh_grace_key,
+            _refresh_key,
+            decode_access_token,
+            rotate_refresh_token,
+        )
+
+        redis, store, ttl = self._fake_redis()
+        store[_refresh_key("old")] = json.dumps(
+            {"sub": "abc", "role": "reporter", "tier": 1}
+        )
+
+        _, first = await rotate_refresh_token("old", redis)
+        assert ttl[_refresh_grace_key("old")] == 60
+
+        access, second = await rotate_refresh_token("old", redis)
+        assert decode_access_token(access)["sub"] == "abc"
+        assert second != first
+
+        with pytest.raises(InvalidTokenError):
+            await rotate_refresh_token("old", redis)
+
+    @pytest.mark.asyncio
+    async def test_grace_period_can_be_turned_off(self, monkeypatch):
+        from app.services import auth_service
+
+        monkeypatch.setattr(auth_service.settings, "REFRESH_TOKEN_GRACE_SECONDS", 0)
+        redis, store, _ = self._fake_redis()
+        store[auth_service._refresh_key("old")] = json.dumps(
+            {"sub": "abc", "role": "reporter", "tier": 1}
+        )
+
+        await auth_service.rotate_refresh_token("old", redis)
+        with pytest.raises(auth_service.InvalidTokenError):
+            await auth_service.rotate_refresh_token("old", redis)
+
 
 class TestLogout:
     @pytest.mark.asyncio
