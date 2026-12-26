@@ -57,6 +57,7 @@ from fastapi import (
     HTTPException,
     Query,
     Request,
+    Response,
     UploadFile,
     status,
 )
@@ -84,6 +85,8 @@ from app.services.submission_service import (
     InvalidImageError,
     ModerationRejectionError,
     NoInfoRequestError,
+    PhotoLockedError,
+    PhotoNotFoundError,
     RateLimitExceededError,
     ReportNotFoundError,
     ReportOwnershipError,
@@ -91,9 +94,12 @@ from app.services.submission_service import (
     add_photo_to_report,
     add_reporter_followup,
     create_report,
+    delete_photo_if_unused,
     get_nearby_reports,
+    get_own_photo,
     get_own_report,
     list_own_reports,
+    remove_own_photo,
 )
 
 logger = logging.getLogger(__name__)
@@ -459,6 +465,7 @@ async def upload_report_photo(
     lang: str = Depends(get_locale),
 ) -> ReportPhotoResponse:
     """Attach a photo to an existing report (offline sync path)."""
+    replaced_keys: list[str] = []
     image_bytes = await photo.read()
     image_content_type = photo.content_type or "image/jpeg"
     reporter_token = current_user.get("sub", "")
@@ -471,8 +478,18 @@ async def upload_report_photo(
             reporter_token=reporter_token,
             db=db,
             redis=redis,
+            replaced_keys=replaced_keys,
         )
         await db.commit()
+        for key in replaced_keys:
+            await delete_photo_if_unused(key, db)
+    except RateLimitExceededError as exc:
+        raise LocalisedHTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            message_key="errors.rate_limit_exceeded",
+            lang=lang,
+            headers={"Retry-After": "3600"},
+        ) from exc
     except ReportNotFoundError as exc:
         raise LocalisedHTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -531,6 +548,83 @@ async def upload_report_photo(
             else str(report.photo_status)
         ),
     )
+
+
+# ---------------------------------------------------------------------------
+# GET / DELETE /reports/{id}/photo — the reporter's own photo
+# ---------------------------------------------------------------------------
+
+
+def _own_photo_error(exc: SubmissionError, lang: str) -> HTTPException:
+    """Map a service error from the reporter photo routes to HTTP."""
+    if isinstance(exc, ReportNotFoundError):
+        code, key = status.HTTP_404_NOT_FOUND, "errors.report_not_found"
+    elif isinstance(exc, ReportOwnershipError):
+        code, key = status.HTTP_403_FORBIDDEN, "errors.report_ownership"
+    elif isinstance(exc, PhotoNotFoundError):
+        code, key = status.HTTP_404_NOT_FOUND, "errors.not_found"
+    elif isinstance(exc, PhotoLockedError):
+        code, key = status.HTTP_409_CONFLICT, "errors.forbidden"
+    else:
+        code, key = status.HTTP_500_INTERNAL_SERVER_ERROR, "errors.internal"
+    return LocalisedHTTPException(status_code=code, message_key=key, lang=lang)
+
+
+@router.get(
+    "/{report_id}/photo",
+    status_code=status.HTTP_200_OK,
+    summary="Get the photo on your own report",
+    description=(
+        "Streams the photo as JPEG bytes. HTTP 404 until faces and ID documents "
+        "have been hidden, and when the report has no photo of the caller's."
+    ),
+    responses={200: {"content": {"image/jpeg": {}}}},
+)
+async def get_own_report_photo(
+    report_id: UUID,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    lang: str = Depends(get_locale),
+) -> Response:
+    """Return the reporter's own photo."""
+    try:
+        image_bytes = await get_own_photo(
+            report_id=report_id, reporter_token=current_user.get("sub", ""), db=db
+        )
+    except SubmissionError as exc:
+        raise _own_photo_error(exc, lang) from exc
+    return Response(
+        content=image_bytes,
+        media_type="image/jpeg",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@router.delete(
+    "/{report_id}/photo",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Remove the photo from your own report",
+    description=(
+        "Deletes the stored photo and the AI results based on it. The report "
+        "stays. HTTP 409 once an analyst has reviewed the report."
+    ),
+)
+async def delete_own_report_photo(
+    report_id: UUID,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    lang: str = Depends(get_locale),
+) -> Response:
+    """Remove the reporter's own photo."""
+    try:
+        key = await remove_own_photo(
+            report_id=report_id, reporter_token=current_user.get("sub", ""), db=db
+        )
+    except SubmissionError as exc:
+        raise _own_photo_error(exc, lang) from exc
+    await db.commit()
+    await delete_photo_if_unused(key, db)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 # ---------------------------------------------------------------------------
