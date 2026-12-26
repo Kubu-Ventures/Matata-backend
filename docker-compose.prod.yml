@@ -14,6 +14,10 @@ services:
     # `!reset` is required: Compose merges list fields with the base file, so a
     # plain `[]` would keep the base's code mount, dev command and ports.
     volumes: !reset []            # No code mount in production; image is immutable
+    # Only the server itself can reach the app; the host's nginx proxies to it.
+    # Docker bypasses ufw, so a port published without 127.0.0.1 is public.
+    ports: !override
+      - "127.0.0.1:8081:8000"
     command: !reset null          # Use the image's entrypoint.sh + gunicorn CMD, not the base uvicorn --reload
     restart: unless-stopped
     environment:
@@ -52,7 +56,8 @@ services:
   # Stores reporter photo uploads. Fully compatible with the S3StorageService;
   # no code changes needed to switch between MinIO and AWS S3.
   #
-  # Admin console: http://<vps-ip>:9001  (protect with firewall in production)
+  # Admin console, from your own computer:
+  #   ssh -L 9001:127.0.0.1:9001 <user>@<vps-ip>   then open http://localhost:9001
   # After first boot, create the bucket once:
   #   docker exec -it <minio-container> mc alias set local http://localhost:9000 \
   #       "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD"
@@ -61,8 +66,8 @@ services:
     image: quay.io/minio/minio:latest
     restart: unless-stopped
     command: server /data --console-address ":9001"
-    ports:
-      - "9001:9001"               # Admin console — block with ufw in production
+    ports: !override              # Also drops the base file's public port 9000
+      - "127.0.0.1:9001:9001"
     environment:
       MINIO_ROOT_USER: "${MINIO_ROOT_USER}"
       MINIO_ROOT_PASSWORD: "${MINIO_ROOT_PASSWORD}"
@@ -74,6 +79,11 @@ services:
       timeout: 10s
       retries: 3
       start_period: 20s
+
+  # ── Mailpit — holds every email it catches, so never public ───
+  mailpit:
+    ports: !override
+      - "127.0.0.1:8025:8025"
 
   # ── LibreTranslate — self-hosted translation engine ──────────
   # Powers multilingual error messages and UI strings for all 30+ supported
@@ -102,7 +112,7 @@ services:
   # ── Nginx Reverse Proxy ──────────────────────────────────────
   # Requires a domain name and TLS certificates in ./infra/certs/.
   # Not started by default — enable with: --profile proxy
-  # When working from a bare IP (no domain), access the app on port 8000 directly.
+  # Without a domain, reach the app through SSH: ssh -L 8081:127.0.0.1:8081 <user>@<vps-ip>
   nginx:
     profiles: [proxy]
     image: nginx:1.27-alpine

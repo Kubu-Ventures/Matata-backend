@@ -127,15 +127,6 @@ walks `reporter_trust_tier` up and down within `[0, 2]`; a
 confirm-/reject-merge workflow and orphaning `possible_duplicate_of_id`.
 *File:* `app/services/analyst_service.py:471-560`.
 
-#### M-4 · `/reports/nearby` exposes the incident map with no auth
-`GET /reports/nearby` requires no token and no app-level rate limit, and
-returns exact `lat`/`lng`, `status`, `damage_severity` and timestamps for
-every report near a point. Coordinate scanning reconstructs the full
-incident map. For conflict settings this is a protection risk. The 30-second
-per-cell cache is the only throttle.
-*Files:* `app/api/v1/routes/reports.py:423-454`,
-`app/services/submission_service.py:739-844`.
-
 #### M-5 · Exports carry un-scrubbed reporter free text and exact coordinates
 `landmark_description`, `most_pressing_needs` and `photo_url` are exported
 verbatim in GeoJSON/CSV/Shapefile whose docstring guarantees the output is
@@ -153,17 +144,6 @@ replayed (already-rotated) token returns a generic "invalid" with no
 token-family revocation and no security signal. The inline comment claims
 "Atomically invalidate".
 *File:* `app/services/auth_service.py:794-831`.
-
-#### M-7 · Self-calibration runs only as a GET side effect
-The divergence-threshold "active learning loop" recalibrates **only** when a
-human opens `GET /analyst/ai-accuracy`. There is no scheduled job, so the
-loop is closed opportunistically and the threshold goes stale after
-`AI_DIVERGENCE_STALENESS_DAYS`. Calibration also uses **all-time** feedback
-with no recency weighting (`SELECT * FROM ai_feedback`, unbounded), so once
-the table is large the threshold responds very slowly to genuine model
-drift -- the opposite of the stated intent. The two-key threshold write is
-non-atomic.
-*File:* `app/services/analyst_service.py:1004-1180`.
 
 #### M-8 · Post-commit dispatch failures are never reconciled
 In `submit_report`, if `redis.set(gate)` or `queue.publish_*` raises **after**
@@ -193,21 +173,13 @@ hard-coded `{"status": "pending"}` regardless of the real prior state.
 
 ### LOW / NOTES
 
+Only items since fixed are listed here; open items are tracked privately.
+
 | # | Note |
 |---|---|
 | L-1 | `duplicate_tasks._load_candidates`: `id != ALL(:existing_ids)` with an empty list can raise Postgres *"cannot determine type of empty array"*, which the broad `except` swallows -- silently falling back to a bounding-box scan instead of `ST_DWithin` whenever there is no building match. Needs runtime confirmation (watch `celery-duplicate` logs for the fallback warning). `app/workers/duplicate_tasks.py:208-258`. |
-| L-2 | Three rate limiters do `INCR` then conditional `EXPIRE`; a crash between them leaves a TTL-less key → permanent lockout for that identifier. `submission_service.py:258-261`, `auth_service.py:374-376`, `submission_service` nearby path. Use `SET k 0 EX n NX` + `INCR`. |
-| L-3 | `hash_identifier()` is a single fast `SHA256(salt‖value)` over low-entropy inputs (phone numbers ≈ 10⁹ space). If the DB **and** the `.env` salt both leak, phone numbers are recoverable in seconds. Deterministic lookup rules out a slow KDF, but an HMAC keyed by a secret held in a KMS (not `.env`) is a clear upgrade. Disclose this honestly in the impact report rather than claiming strong anonymisation. `auth_service.py:152-169`. |
-| L-4 | The 10-submissions/hour limit is keyed on JWT `sub`; a fresh `sub` is one unauthenticated `POST /auth/anonymous` away. It is per-session, not per-device. Abuse mitigation genuinely rests on moderation + trust tiers + analyst triage -- say so. `reports.py:206`. |
-| L-5 | No application-level request-body size cap; the system relies entirely on `nginx client_max_body_size 20m`. A deployment that exposes uvicorn directly is unprotected against a multi-GB JSON body (the sanitisation middleware reads the whole body into memory). `middleware.py:172-214`. |
 | L-6 | `GISService._nearest_neighbour` confidence = `1 − dist/radius`, and `radius` grows with reported GPS accuracy → the same building at the same distance yields a different `footprint_match_confidence` per device. The stored confidence is not comparable across reports. `gis_service.py:210-263,301-318`. |
 | L-7 | `GISService.update_building_severity` takes MAX severity across **all** linked reports regardless of `status` (includes `rejected` / `duplicate`) and never downgrades. One rejected "destroyed" report pins a building to "destroyed" on the public heatmap indefinitely. `gis_service.py:137-176`. |
-| L-8 | `get_nearby_reports` applies `LIMIT 50` on the bounding-box query **before** the precise haversine filter. In a dense hotspot, genuinely-near reports can be dropped from the pre-submission duplicate check. `submission_service.py:787-820`. |
-| L-9 | Docstring drift: `duplicate_tasks.py` header still describes the old silent AUTO_MERGE; `ReviewPriority` docstring says `low` needs quality ≥ 0.60 but the code only checks `< 0.30`. |
-| L-10 | `ai_tasks.py` calls `asyncio.run()` twice per task (a fresh event loop for the download and again for the vision call). Fine on the prefork pool; raises on a gevent/eventlet pool. Consider one `asyncio.run()` wrapping both. |
-| L-11 | GIS task **retries the whole task** if `_invalidate_gis_caches` hits a transient Redis error *after* the DB commit, instead of swallowing it the way the AI task swallows SSE-publish failures. `gis_tasks.py:213-221,248-254`. |
-| L-12 | `reports.py::_get_raw_token` is dead code. |
-| L-13 | `is_agreement` on a `reject` compares the AI severity guess to the reporter's claimed severity; a rejected spam report where the two happen to match is recorded as "AI agreed", mildly polluting the calibration signal. `analyst_service.py` `_log_ai_feedback`. |
 
 ---
 
@@ -245,11 +217,10 @@ hard-coded `{"status": "pending"}` regardless of the real prior state.
 2. **H-2** -- unify the perceptual hash (dedup correctness).
 3. **M-5** -- free-text / coordinate handling in exports (do-no-harm;
    reviewers will look here first).
-4. **M-4** -- authenticate or coarsen `/reports/nearby`.
-5. **M-1** -- load footprints in every evaluation run and document the
+4. **M-1** -- load footprints in every evaluation run and document the
    dependency.
-6. **M-2**, **M-3**, **M-6**, **M-8/9/10** -- correctness and robustness.
-7. The rest as normal backlog. Fix the non-hermetic GIS test so CI is green.
+5. **M-2**, **M-3**, **M-6**, **M-8/9/10** -- correctness and robustness.
+6. The rest as normal backlog. Fix the non-hermetic GIS test so CI is green.
 
 ---
 
@@ -276,10 +247,9 @@ this table stays the single list of what changed. See
 | **M-8 / M-9** | ✅ Fixed | New `app/workers/reconciliation_tasks.py` sweep (`reconcile_stuck_reports`) re-drives `pending` reports older than a 15-min grace period whose GIS / AI / dedup stage is demonstrably incomplete. Runs on Celery beat every 5 min (new `celery-beat` compose service) or on demand via `python -m app.cli reconcile`. A durable `report.duplicate_scored` audit row is now written on every terminal dedup outcome so the sweep can tell "scored, independent" from "scoring job lost". |
 | **M-10** | ✅ Fixed | `_score_report_impl` now no-ops unless the report is still `pending` -- a re-dispatch or gate double-decrement can't move an analyst-actioned report back to `pending_merge_review` or re-flag it. |
 | **M-1** | ⚙️ Handled in eval | Not a code bug -- an operational dependency. The simulation harness seeds a full footprint grid before every run so the `building` (40 %) signal and the `≥ 0.9` merge-review path are actually exercised; the deployment guide states the dependency. Since 2026-10-09 a missing building match (or photo, or GPS) is left out of the score instead of counting as 0, so duplicates are still flagged where no footprints are loaded; merge review still needs a building match and GPS on both reports. |
-| **M-4** | 📋 Roadmap | `/reports/nearby` auth/coarsening -- deliberately deferred; documented with rationale in the technical report. Needs a product decision on the public-map contract. |
-| **M-7** | 📋 Roadmap | Scheduled + recency-weighted self-calibration -- deferred. The beat infrastructure added for M-8/9 is the hook it will use. |
 | **L-1** | ✅ Fixed (found by sim) | `duplicate_tasks._load_candidates`: the PostGIS candidate query raised on an untyped/mistyped `existing_ids` array, aborting the transaction; the `except` fallback then died with `InFailedSqlTransaction`, so `score_report` failed for whole batches. Worse than the audit's "silently falls back" description. Fix: `CAST(:existing_ids AS uuid[])` plus `db.rollback()` at the top of the `except`. Regression test added. Deduplication recall went from near-zero to 1.0 on the same scenario. |
 | **Mod-audit** | ✅ Fixed (found by sim) | Moderation-rejection audit rows (spec section 8.2.1) were flushed by the service then rolled back, because the 422 is raised before the route commits. The simulation reported 0 rejection audit rows despite 4 blocked images. Fix: the two route handlers on this path commit the flushed audit row before raising the 422. Regression test added. |
 | **L-6** | ✅ Superseded (2026-10-07) | `1 − dist/radius` is gone. Confidence is now the matched building's probability among the candidates within the search radius, from a Gaussian on distance scaled by the phone's reported accuracy (`gis_service.py`, PR #31). A given value means the same thing on any device; on the OSM replay, matches scored ≥ 0.8 were right 97% (Kibera) and 98% (Kilimani) of the time. |
 | **L-7** | ✅ Fixed (2026-10-09) | Building severity is recomputed from scratch, as the worst severity among linked reports that are **not rejected**, falling back to `none`, so it can go down as well as up. Done in both `GISService.update_building_severity` (SQL, on match) and `analyst_service._recompute_building_severity` (on every status change, replacing the raise-only `_sync_building_severity`). Duplicates still count: they are genuine reports of the same damage, and dropping them could understate it. The SQL was checked on PostGIS 15-3.4. (The public heatmap was never affected: it plots report severities and already excludes rejected reports.) |
-| **L-2…L-5, L-8…L-13** | 📋 Backlog | Tracked; none blocking. `sim_providers.py` mypy error fixed in passing. |
+
+Items still open are tracked privately and are not listed in this document.

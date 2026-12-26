@@ -1,6 +1,6 @@
 # CrisisMap Frontend Integration Guide
 
-**Base URL (production):** `http://157.173.121.74:8000`
+**Base URL (production):** `https://api.matatacrisis.xyz`
 **Interactive docs:** `http://localhost:8000/docs` on a development server (turned off in production)
 **API version prefix:** `/api/v1`
 
@@ -1461,7 +1461,7 @@ Accept: text/event-stream
 
 ```javascript
 const eventSource = new EventSource(
-  'http://157.173.121.74:8000/api/v1/analyst/stream',
+  'https://api.matatacrisis.xyz/api/v1/analyst/stream',
   {
     headers: { 'Authorization': `Bearer ${token}` }
     // Note: native EventSource does not support custom headers.
