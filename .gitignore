@@ -111,3 +111,6 @@ simulation/out/
 deploy/operator.env
 deploy/counties/
 deploy/shared/sites/*.caddy
+
+# Local test database
+test.db
