@@ -18,9 +18,10 @@ from __future__ import annotations
 import logging
 
 import redis as sync_redis
-from fastapi import APIRouter, HTTPException, Path, status
+from fastapi import APIRouter, Depends, HTTPException, Path, status
 from fastapi.responses import JSONResponse
 
+from app.api.v1.routes.auth import require_phone_login
 from app.core.config import settings
 
 logger = logging.getLogger(__name__)
@@ -37,6 +38,7 @@ def _digits_spaced(otp_code: str) -> str:
 
 @router.get(
     "/voice/otp/{session_id}",
+    dependencies=[Depends(require_phone_login)],
     summary="AT Voice OTP callback",
     description=(
         "Called by Africa's Talking when the recipient answers the OTP call. "

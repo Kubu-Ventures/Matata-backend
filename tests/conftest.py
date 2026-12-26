@@ -16,6 +16,8 @@ os.environ.setdefault("REDIS_URL", "redis://localhost:6379")
 os.environ.setdefault("JWT_SECRET_KEY", "x" * 64)
 os.environ.setdefault("PHONE_HASH_SALT", "x" * 32)
 os.environ.setdefault("SMS_GATEWAY", "console")
+# Off by default in the app; on here so the retained phone login stays tested.
+os.environ.setdefault("PHONE_LOGIN_ENABLED", "true")
 os.environ.setdefault("AFRICASTALKING_API_KEY", "")
 os.environ.setdefault("AFRICASTALKING_USERNAME", "")
 # ── New env vars added by submission feature ─────────────────────────────────

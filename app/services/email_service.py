@@ -145,7 +145,9 @@ class SMTPEmailProvider:
     def _send_sync(self, to: str, subject: str, body: str) -> None:
         """Blocking SMTP send — called from a thread-pool executor."""
         msg = MIMEText(body, "plain", "utf-8")
-        msg["Subject"] = subject
+        # Subjects can contain reporter text; a line break in a header makes the
+        # email library refuse to send, which would lose the alert.
+        msg["Subject"] = " ".join(subject.split())
         msg["From"] = self._from_email
         msg["To"] = to
 

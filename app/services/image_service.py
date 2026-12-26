@@ -72,33 +72,36 @@ def compress_image(
     Raises:
         ValueError: If *image_bytes* cannot be decoded as a known image format.
     """
+    # Pillow reads pixels lazily, so a damaged file can fail at any step below.
     try:
         raw: Image.Image = Image.open(io.BytesIO(image_bytes))
+
+        # Step 2 — apply EXIF orientation before any spatial operations.
+        img: Image.Image = ImageOps.exif_transpose(raw)
+
+        # Step 4 — resize only when necessary; never upscale.
+        w, h = img.size
+        if max(w, h) > max_dimension:
+            scale = max_dimension / max(w, h)
+            img = img.resize(
+                (round(w * scale), round(h * scale)), Image.Resampling.LANCZOS
+            )
+
+        # Step 5 — JPEG does not support transparency; convert palette/RGBA/etc.
+        if img.mode not in ("RGB", "L"):
+            img = img.convert("RGB")
+
+        # Step 6 — encode; saving to a new buffer implicitly strips all EXIF.
+        buf = io.BytesIO()
+        img.save(
+            buf,
+            format="JPEG",
+            quality=quality,
+            optimize=True,
+            subsampling=_JPEG_SUBSAMPLING,
+        )
     except Exception as exc:
         raise ValueError(f"Cannot decode image: {exc}") from exc
-
-    # Step 2 — apply EXIF orientation before any spatial operations.
-    img: Image.Image = ImageOps.exif_transpose(raw)
-
-    # Step 4 — resize only when necessary; never upscale.
-    w, h = img.size
-    if max(w, h) > max_dimension:
-        scale = max_dimension / max(w, h)
-        img = img.resize((round(w * scale), round(h * scale)), Image.Resampling.LANCZOS)
-
-    # Step 5 — JPEG does not support transparency; convert palette/RGBA/etc.
-    if img.mode not in ("RGB", "L"):
-        img = img.convert("RGB")
-
-    # Step 6 — encode; saving to a new buffer implicitly strips all EXIF.
-    buf = io.BytesIO()
-    img.save(
-        buf,
-        format="JPEG",
-        quality=quality,
-        optimize=True,
-        subsampling=_JPEG_SUBSAMPLING,
-    )
 
     compressed = buf.getvalue()
     original_kb = len(image_bytes) / 1024

@@ -51,6 +51,7 @@ from typing import TYPE_CHECKING, Optional
 from jose import JWTError, jwt
 from redis.asyncio import Redis
 
+from app.core.client_ip import public_ip_group
 from app.core.config import settings
 from app.services.sms import SMSDeliveryError, get_sms_gateway
 
@@ -393,6 +394,41 @@ async def check_rate_limit(
             "Rate limit exceeded for bucket %s (%d/%d)", bucket, count, limit
         )
         raise RateLimitedError("Too many requests. Please try again shortly.")
+
+
+async def check_ip_rate_limit(
+    redis: Redis,
+    action: str,
+    client_ip: str,
+    limit: int,
+    window_seconds: int,
+) -> None:
+    """Limit how often one public IP address may perform *action*.
+
+    The address is only used as a salted hash. A *limit* of 0 turns the check
+    off. Requests without a public address are not limited, because everyone
+    behind such a proxy would otherwise share one allowance.
+
+    Raises:
+        RateLimitedError: If the address has exceeded *limit* in the window.
+    """
+    if limit <= 0:
+        return
+    group = public_ip_group(client_ip)
+    if group is None:
+        if settings.ENVIRONMENT == "production":
+            logger.warning(
+                "Per-IP limit for %s skipped: no public client address. "
+                "Check that the proxy sets X-Forwarded-For.",
+                action,
+            )
+        return
+    await check_rate_limit(
+        redis,
+        bucket=f"{action}:ip:{hash_identifier(group)}",
+        limit=limit,
+        window_seconds=window_seconds,
+    )
 
 
 # ---------------------------------------------------------------------------

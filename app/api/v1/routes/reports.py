@@ -56,6 +56,7 @@ from fastapi import (
     Form,
     HTTPException,
     Query,
+    Request,
     UploadFile,
     status,
 )
@@ -64,6 +65,8 @@ from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.routes.auth import get_current_user
+from app.core.client_ip import get_client_ip
+from app.core.config import settings
 from app.core.dependencies import get_db, get_redis
 from app.core.i18n import LocalisedHTTPException, get_locale
 from app.schemas.report_submission import (
@@ -75,8 +78,10 @@ from app.schemas.report_submission import (
     ReporterFollowupRequest,
     ReportPhotoResponse,
 )
+from app.services.auth_service import RateLimitedError, Role, check_ip_rate_limit
 from app.services.queue_service import RedisQueueService
 from app.services.submission_service import (
+    InvalidImageError,
     ModerationRejectionError,
     NoInfoRequestError,
     RateLimitExceededError,
@@ -162,6 +167,7 @@ def _get_raw_token(
     ),
 )
 async def submit_report(
+    request: Request,
     metadata: Annotated[
         str,
         Form(
@@ -197,6 +203,24 @@ async def submit_report(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=str(exc),
         ) from exc
+
+    # ── Per-IP limit — new anonymous sessions must not reset the allowance ───
+    if current_user.get("role") == Role.anonymous_reporter.value:
+        try:
+            await check_ip_rate_limit(
+                redis,
+                action="anonymous_report",
+                client_ip=get_client_ip(request),
+                limit=settings.ANONYMOUS_REPORTS_PER_IP_PER_HOUR,
+                window_seconds=3600,
+            )
+        except RateLimitedError as exc:
+            raise LocalisedHTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                message_key="errors.rate_limit_exceeded",
+                lang=lang,
+                headers={"Retry-After": "3600"},
+            ) from exc
 
     # ── Read photo bytes ─────────────────────────────────────────────────────
     image_bytes: Optional[bytes] = None
@@ -266,6 +290,12 @@ async def submit_report(
             message_key="errors.image_rejected",
             lang=lang,
         )
+    except InvalidImageError as exc:
+        raise LocalisedHTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            message_key="errors.image_rejected",
+            lang=lang,
+        ) from exc
     except SubmissionError as exc:
         raise LocalisedHTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -467,6 +497,12 @@ async def upload_report_photo(
             message_key="errors.image_rejected",
             lang=lang,
         )
+    except InvalidImageError as exc:
+        raise LocalisedHTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            message_key="errors.image_rejected",
+            lang=lang,
+        ) from exc
     except SubmissionError as exc:
         raise LocalisedHTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
