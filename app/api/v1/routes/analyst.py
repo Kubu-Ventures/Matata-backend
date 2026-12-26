@@ -67,6 +67,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.routes.auth import get_optional_user, require_role
 from app.core.dependencies import get_db, get_redis
+from app.models.enums import PhotoStatus
 from app.schemas.analyst_schemas import (
     AIAccuracyResponse,
     AnalystNoteCreateRequest,
@@ -335,7 +336,7 @@ async def get_report_detail(
     ),
     responses={
         200: {"content": {"image/jpeg": {}}, "description": "JPEG image bytes."},
-        404: {"description": "Report not found, or has no photo."},
+        404: {"description": "Report not found, or no photo ready to view."},
         403: {"description": "Caller does not have analyst/responder/admin role."},
     },
 )
@@ -361,6 +362,15 @@ async def get_report_photo(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="This report has no photo.",
+        )
+    if detail.photo_status in (
+        PhotoStatus.processing,
+        PhotoStatus.ai_processing_failed,
+    ):
+        # Faces and ID documents may not have been hidden yet.
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="This photo has not been checked yet.",
         )
 
     storage = get_storage_service()

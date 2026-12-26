@@ -10,7 +10,7 @@ settings that policy depends on, so a deployment does what the policy says.
 | Data | Where | Notes |
 | --- | --- | --- |
 | Report fields (location, damage, needs, landmark text) | `report` table | Free text is HTML-stripped on the way in |
-| Photo | Object storage, key in `report.photo_url` | EXIF/GPS removed before upload (`image_service.py`) |
+| Photo | Object storage, key in `report.photo_url` | EXIF/GPS removed before upload (`image_service.py`); faces and identity documents hidden by the AI worker soon after (`photo_privacy_service.py`) |
 | Photo fingerprint | `report.photo_phash` | Used for duplicate detection; not an image |
 | Reporter identity | `report.reporter_token_hash` | Salted SHA-256 of the session token, never the token |
 | Login identifiers (email, Privy DID, phone) | `analyst_accounts`, JWT `sub` | Salted SHA-256 only; plaintext never stored or logged |
@@ -29,7 +29,26 @@ round coordinates (`location_precision=reduced|coarse`).
 | --- | --- | --- |
 | `PHOTO_RETENTION_DAYS` | Photos are deleted after a fixed number of days | The number in section 7 of the policy (for example `90`). `0` keeps photos indefinitely and must not be used with the published policy |
 | `MODERATION_PROVIDER` | Photos are checked for harmful content | `rekognition` in production; `mock` checks nothing |
+| `PHOTO_PRIVACY_PROVIDER` | Faces and identity documents are hidden in photos | `local` in production (set in `docker-compose.prod.yml`); `mock` hides nothing |
 | `VISION_PROVIDER`, `GEOCODING_PROVIDER`, `TRANSLATION_PROVIDER`, `SMS_GATEWAY`, `STORAGE_BACKEND` | Section 5 lists every outside service that sees data | Remove the providers you do not use from the policy's table, and add your hosting provider |
+
+## Faces and identity documents in photos
+
+The AI worker hides these on our own server (`photo_privacy_service.py`) and
+overwrites the stored photo. It happens after the upload so that reporters do
+not wait for it. Until then the photo sits in private storage as uploaded:
+analysts cannot open it and the AI provider has not seen it.
+
+- **Faces** are found with a bundled OpenCV model. If this check cannot run,
+  the task retries, and if it keeps failing the photo stays closed to analysts.
+- **Identity documents** are found by their wording (for example "date of
+  birth"). If this scan fails or times out, the photo goes ahead and the worker
+  logs `Photo document check failed`.
+
+The moderation provider sees the original photo, because harmful content is
+checked first. The checks can miss faces that are turned away, covered or very
+small, and documents that are blurred, handwritten or not in English. They
+apply to new photos only.
 
 ## Photo retention
 
